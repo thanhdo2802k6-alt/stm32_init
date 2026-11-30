@@ -23,6 +23,25 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
+#include <stdio.h>
+#include <string.h>
+
+// Lớp 1: Hệ thống & Scheduler
+#include "global.h"
+#include "scheduler.h"
+#include "software_timer.h"
+
+// Lớp 2: Drivers Phần cứng
+#include "button.h"
+#include "traffic_light.h"
+#include "lcd.h"
+#include "dht20.h"
+
+// Lớp 3: Máy trạng thái FSM
+#include "fsm_automatic.h"
+#include "fsm_manual.h"
+#include "fsm_tuning.h"
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -62,7 +81,234 @@ static void MX_I2C1_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
+    if (htim->Instance == TIM2) SCH_Update();
+}
+// Task 1: Quét 4 nút nhấn chống dội (10ms / 1 tick)
+void task_button_scan(void) {
+    button_reading();
+}
 
+// Task 2: Chạy bộ đếm Software Timer (10ms / 1 tick)
+void task_timer_run(void) {
+    timerRun();
+}
+
+// Task 3: Chạy Máy trạng thái điều khiển hệ thống (10ms / 1 tick)
+void task_fsm_run(void) {
+	switch (app_mode){
+	case MODE_NORMAL:
+	    fsm_automatic_run();
+	    break;
+	case MODE_MANUAL:
+	    fsm_manual_run();
+	    break;
+	case MODE_SET_RED:
+	case MODE_SET_AMBER:
+	case MODE_SET_GREEN:
+	    fsm_tuning_run();
+	    break;
+	default:
+	    fsm_automatic_run();
+	    break;
+	}
+}
+
+// Task 4: Chuẩn bị nội dung hiển thị LCD.
+#define LCD_INIT_RETRY_TICKS 100U
+
+char buf_line1[17];
+char buf_line2[17];
+static char lcd_cache_line1[17];
+static char lcd_cache_line2[17];
+static uint8_t lcd_cache_valid[2] = {0U, 0U};
+static uint32_t lcd_init_task_id = NO_TASK_ID;
+static uint16_t lcd_init_retry_ticks = 0U;
+
+static void format_lcd_lines(void) {
+    if (app_mode == MODE_SET_RED ||
+        app_mode == MODE_SET_AMBER ||
+        app_mode == MODE_SET_GREEN) {
+        TuningFeedback feedback = fsm_tuning_get_feedback();
+        if (feedback == TUNING_FEEDBACK_INVALID) {
+            snprintf(buf_line1, sizeof(buf_line1), "RED != GRN + YEL");
+            snprintf(buf_line2, sizeof(buf_line2), "R:%02u G:%02u Y:%02u  ",
+                     (unsigned int)fsm_tuning_get_setting_red(),
+                     (unsigned int)fsm_tuning_get_setting_green(),
+                     (unsigned int)fsm_tuning_get_setting_amber());
+            return;
+        }
+        if (feedback == TUNING_FEEDBACK_SAVED) {
+            snprintf(buf_line1, sizeof(buf_line1), "SAVED           ");
+            snprintf(buf_line2, sizeof(buf_line2), "R:%02u G:%02u Y:%02u  ",
+                     (unsigned int)fsm_tuning_get_setting_red(),
+                     (unsigned int)fsm_tuning_get_setting_green(),
+                     (unsigned int)fsm_tuning_get_setting_amber());
+            return;
+        }
+    }
+
+    switch (app_mode) {
+        case MODE_NORMAL:
+            switch (status) {
+                case PHASE_A_GREEN:
+                    snprintf(buf_line1, sizeof(buf_line1), "AUTO A:G%02u B:R%02u",
+                             (unsigned int)count1, (unsigned int)count2);
+                    break;
+                case PHASE_A_AMBER:
+                    snprintf(buf_line1, sizeof(buf_line1), "AUTO A:Y%02u B:R%02u",
+                             (unsigned int)count1, (unsigned int)count2);
+                    break;
+                case PHASE_B_GREEN:
+                    snprintf(buf_line1, sizeof(buf_line1), "AUTO A:R%02u B:G%02u",
+                             (unsigned int)count1, (unsigned int)count2);
+                    break;
+                case PHASE_B_AMBER:
+                    snprintf(buf_line1, sizeof(buf_line1), "AUTO A:R%02u B:Y%02u",
+                             (unsigned int)count1, (unsigned int)count2);
+                    break;
+                default:
+                    snprintf(buf_line1, sizeof(buf_line1), "TRAFFIC ERROR");
+                    break;
+            }
+            if (dht20_ok) {
+                int t_tenths = (int)(temperature * 10.0f);
+                int t_magnitude = (t_tenths < 0) ? -t_tenths : t_tenths;
+                const char *t_sign = (t_tenths < 0) ? "-" : "";
+
+                int h_tenths = (int)(humidity * 10.0f);
+
+                int written = snprintf(buf_line2, sizeof(buf_line2),
+                                       "T:%s%d.%dC H:%d.%d%%",
+                                       t_sign, t_magnitude / 10,
+                                       t_magnitude % 10, h_tenths / 10,
+                                       h_tenths % 10);
+                if (written < 0) {
+                    written = 0;
+                } else if (written > (int)(sizeof(buf_line2) - 1)) {
+                    written = (int)(sizeof(buf_line2) - 1);
+                }
+
+                memset(buf_line2 + written, ' ',
+                       sizeof(buf_line2) - 1 - (size_t)written);
+                buf_line2[sizeof(buf_line2) - 1] = '\0';
+            } else {
+                snprintf(buf_line2, sizeof(buf_line2), "DHT20 ERROR!    ");
+            }
+            break;
+        case MODE_MANUAL:
+            snprintf(buf_line1, sizeof(buf_line1), "MODE MANUAL     ");
+            switch (status) {
+                case PHASE_A_GREEN: snprintf(buf_line2, sizeof(buf_line2), "1:GREEN 2:RED   "); break;
+                case PHASE_A_AMBER: snprintf(buf_line2, sizeof(buf_line2), "1:AMBER 2:RED   "); break;
+                case PHASE_B_GREEN: snprintf(buf_line2, sizeof(buf_line2), "1:RED 2:GREEN   "); break;
+                case PHASE_B_AMBER: snprintf(buf_line2, sizeof(buf_line2), "1:RED 2:AMBER   "); break;
+                default:            snprintf(buf_line2, sizeof(buf_line2), "1:OFF 2:OFF     "); break;
+            }
+            break;
+
+        /* ================================================================== */
+        /* 3. CHẾ ĐỘ CHỈNH THỜI GIAN (MODE_TUNING)                            */
+        /* ================================================================== */
+        case MODE_SET_RED:
+            snprintf(buf_line1, sizeof(buf_line1), "MODE SET RED    ");
+            snprintf(buf_line2, sizeof(buf_line2), "RED TIME:%02us   ",
+                     (unsigned int)count1);
+            break;
+
+        case MODE_SET_GREEN:
+            snprintf(buf_line1, sizeof(buf_line1), "MODE SET GREEN  ");
+            snprintf(buf_line2, sizeof(buf_line2), "GREEN TIME:%02us ",
+                     (unsigned int)count1);
+            break;
+
+        case MODE_SET_AMBER:
+            snprintf(buf_line1, sizeof(buf_line1), "MODE SET AMBER  ");
+            snprintf(buf_line2, sizeof(buf_line2), "AMBER TIME:%02us ",
+                     (unsigned int)count1);
+            break;
+
+        default:
+            snprintf(buf_line1, sizeof(buf_line1), "WAITING         ");
+            snprintf(buf_line2, sizeof(buf_line2), "                ");
+            break;
+    }
+
+}
+
+void task_lcd_update_line1(void) {
+    if (!lcd_is_ready()) return;
+    format_lcd_lines();
+    if (lcd_cache_valid[0] && strcmp(buf_line1, lcd_cache_line1) == 0) {
+        return;
+    }
+    if (lcd_write_line(0U, buf_line1) == HAL_OK) {
+        memcpy(lcd_cache_line1, buf_line1, sizeof(lcd_cache_line1));
+        lcd_cache_valid[0] = 1U;
+    }
+}
+
+void task_lcd_update_line2(void) {
+    if (!lcd_is_ready()) return;
+    format_lcd_lines();
+    if (lcd_cache_valid[1] && strcmp(buf_line2, lcd_cache_line2) == 0) {
+        return;
+    }
+    if (lcd_write_line(1U, buf_line2) == HAL_OK) {
+        memcpy(lcd_cache_line2, buf_line2, sizeof(lcd_cache_line2));
+        lcd_cache_valid[1] = 1U;
+    }
+}
+
+void task_lcd_init(void) {
+    if (lcd_init_retry_ticks > 0U) {
+        lcd_init_retry_ticks--;
+        if (lcd_init_retry_ticks == 0U) {
+            lcd_init();
+        }
+        return;
+    }
+
+    HAL_StatusTypeDef init_status = lcd_init_tick();
+    if (init_status == HAL_BUSY) {
+        return;
+    }
+    if (init_status != HAL_OK) {
+        lcd_init_retry_ticks = LCD_INIT_RETRY_TICKS;
+        return;
+    }
+
+    lcd_cache_valid[0] = 0U;
+    lcd_cache_valid[1] = 0U;
+    if (lcd_write_line(0U, "SYSTEM READY!") == HAL_OK) {
+        snprintf(lcd_cache_line1, sizeof(lcd_cache_line1), "SYSTEM READY!");
+        lcd_cache_valid[0] = 1U;
+    }
+
+    if (lcd_init_task_id != NO_TASK_ID) {
+        SCH_Delete_Task(lcd_init_task_id);
+        lcd_init_task_id = NO_TASK_ID;
+    }
+}
+
+// Task 5: Đọc định kỳ DHT20; các thao tác I2C có timeout giới hạn.
+void task_dht20_read(void) {
+    float temp = 0.0f, hum = 0.0f;
+    int dht_status = DHT20_Tick(&temp, &hum);
+
+    if (dht_status == 1) {
+        temperature = temp;
+        humidity = hum;
+        dht20_ok = 1;
+    } else if (dht_status == 2) {
+        dht20_ok = 0;
+    }
+}
+
+// Task 6: Nháy LED PA5 báo nhịp tim hệ thống (500ms / 50 ticks)
+void task_led_heartbeat(void) {
+    HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
+}
 /* USER CODE END 0 */
 
 /**
@@ -97,6 +343,30 @@ int main(void)
   MX_TIM2_Init();
   MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
+  // 1. Bắt đầu khởi tạo LCD không chặn.
+  lcd_init();
+
+  // 2. Khởi tạo trạng thái nút nhấn và cảm biến
+  button_init_state();
+  DHT20_InitState();
+
+  // 3. Khởi tạo FSM
+  app_mode = MODE_NORMAL;
+  fsm_automatic_init();
+  SCH_Init();
+
+    // 3. �?ăng ký các Task vào Scheduler (�?ơn vị: Tick 10ms)
+  SCH_Add_Task(task_button_scan,  0, 1);    // Chu kỳ 10ms
+  SCH_Add_Task(task_timer_run,    0, 1);    // Chu kỳ 10ms
+  SCH_Add_Task(task_fsm_run,      0, 1);    // Chu kỳ 10ms
+  lcd_init_retry_ticks = 0U;
+  lcd_init_task_id = SCH_Add_Task(task_lcd_init, 0, 1); // Khởi tạo LCD theo từng bước mỗi 10ms
+  SCH_Add_Task(task_lcd_update_line1, 0, 20);  // Cập nhật dòng 1 mỗi 200ms
+  SCH_Add_Task(task_lcd_update_line2, 10, 20); // Cập nhật dòng 2 lệch 100ms
+  SCH_Add_Task(task_dht20_read,  10, 1);    // Quét state machine mỗi 10ms
+  SCH_Add_Task(task_led_heartbeat,0, 50);   // Chu kỳ 500ms
+  HAL_TIM_Base_Start_IT(&htim2);
+
 
   /* USER CODE END 2 */
 
@@ -104,6 +374,8 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+
+      SCH_Dispatch_Tasks();
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
